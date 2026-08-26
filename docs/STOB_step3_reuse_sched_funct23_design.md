@@ -1,8 +1,8 @@
 # STOB Step 3: `XGEMMINI.REUSE_SCHED` Design
 
-Status: **DESIGN NOT READY**. This document fixes the proposed v1 contract and
-RTL shape, but implementation is blocked until the source checkout's remaining
-integration questions and remote branch permissions are resolved.
+Status: **DESIGN NOT READY**. Gate 8 fails for the requested canonical
+`I0=2` premise: current source derives a larger automatic I tile, so that
+premise is not source-supported without a software tile override.
 
 ## A. Purpose
 
@@ -154,6 +154,24 @@ This must be implemented from the actual registered context fields, not from
 and `loop_being_configured`; it does not provide one named `contextsEmpty`
 signal.
 
+### Gate 6 source conclusion
+
+**PASS for materialized policy state.** `LOOP_WS_CONFIG_*` fields are written
+to `loop_being_configured` before the LOOP_WS fire
+(`LoopMatmul.scala:900-948`). On the LOOP_WS fire, the selected context's
+`configured` bit is set. Subsequent request issue reads the selected
+registered context (`LoopMatmul.scala:967-1081`), not the incoming command.
+The head context remains stable while its stage-start flags are active; after
+all five completion flags, `head_loop.reset()` runs and `head_loop_id`
+toggles (`LoopMatmul.scala:1104-1106`). The tail context is selected for a
+second configuration only while head is configured.
+
+Therefore Custom23 metadata must be copied into each context at LOOP_WS
+accept. No execution-stage lookup of mutable global reuse state is allowed.
+With that materialization rule, two contexts preserve independent policy
+fields. Existing shared `is_resadd` remains outside this proof and v1 must
+reject resadd.
+
 ## F. Consumer transitions
 
 First consumer:
@@ -177,6 +195,80 @@ Pair completion increments `reusePairIndex`, clears
 `reuseSecondConsumer`, and selects the alternate slot for the next pair.
 After the last second consumer, clear `reuseActive`, count, index, and
 descriptor-valid state.
+
+## B-local address capacity proof
+
+Current default source configuration is `DIM=16`, `BANK_NUM=4`,
+`BANK_ROWS=65,536`, `SP_ROWS=262,144` (`Configs.scala:14-43`,
+`GemminiConfigs.scala:98-106`). Thus one context partition is
+`max_addr / 2 = 131,072` local rows.
+
+For requested canonical `I0=2`, `K0=1`, the implied paired-I tile is
+`tile_I=4` (64 rows). The source loop layout uses `tile_K=16` and
+`tile_J=4` for each 64-column B slab. One B slab footprint is:
+
+```text
+B rows = tile_K * tile_J * DIM = 16 * 4 * 16 = 1,024 rows
+B bytes = 1,024 * DIM * 1 byte = 16,384 bytes
+```
+
+`b_ex_spad_id` maps in both load and execute paths
+(`LoopMatmul.scala:967-1008`):
+
+| B slot | `addr_end` | B interval, half-open |
+|---:|---:|---|
+| 1 | `131,072` | `[130,048, 131,072)` |
+| 2 | `262,144` | `[261,120, 262,144)` |
+
+A uses matching partition start:
+
+| A slot | `addr_start` | A interval for 64x256 A slab |
+|---:|---:|---|
+| 1 | `0` | `[0, 1,024)` |
+| 2 | `131,072` | `[131,072, 132,096)` |
+
+Thus A and B intervals do not overlap, including when both IDs have same
+parity. D/C live in accumulator addresses, not scratchpad addresses.
+Different B slots are disjoint by `131,072` rows. Slot 2 ends at the physical
+scratchpad limit and includes the two globally reserved top DIM rows
+(`GBL_B_SP_ROW_ADDR_1/2`); these rows are the existing global B reservation,
+not an additional live A/D region, and current LOOP_WS already uses this
+mapping.
+
+**Gate 8: FAIL for source-only requested premise.** The address arithmetic is
+capacity-safe if `tile_I=4,tile_J=4,tile_K=16` is supplied. But current
+`tiled_matmul_auto` starts WS with `tile_I=8,tile_J=16,tile_K=16` for
+128x256x256 (`gemmini.h:1270-1310`), yielding `I0=1`, not `I0=2`.
+The source therefore does not prove the exact requested canonical
+`I0=2` workload. It proves slot capacity only for an explicit tile override.
+
+## Rolling-SW versus Custom23 command semantics
+
+Under the requested `I0=2,K0=1`, with four J slabs, table entries are:
+
+| pair | consumer | B DRAM address | B slot | LOAD2 | PRELOAD source | COMPUTE source |
+|---:|---|---|---:|---|---|---|
+| 0 | first `(i0,j0)` | `B[j0=0]` | 1 | yes | slot 1 | slot 1 |
+| 0 | second `(i1,j0)` | `0` / NULL | 1 | no | slot 1 | slot 1 |
+| 1 | first `(i0,j1)` | `B[j0=1]` | 2 | yes | slot 2 | slot 2 |
+| 1 | second `(i1,j1)` | `0` / NULL | 2 | no | slot 2 | slot 2 |
+| 2 | first `(i0,j2)` | `B[j0=2]` | 1 | yes | slot 1 | slot 1 |
+| 2 | second `(i1,j2)` | `0` / NULL | 1 | no | slot 1 | slot 1 |
+| 3 | first `(i0,j3)` | `B[j0=3]` | 2 | yes | slot 2 | slot 2 |
+| 3 | second `(i1,j3)` | `0` / NULL | 2 | no | slot 2 | slot 2 |
+
+Rolling-SW materializes NULL as B DRAM address zero before LOOP_WS
+(`gemmini.h:780-856`). Custom23 keeps real B address in both software
+commands, then materializes zero into the second consumer's context at
+LOOP_WS accept. Both produce identical generated LOAD2 behavior, preload
+source, compute source, and B traffic.
+
+ReservationStation load dependencies use destination local-address overlap
+(`ReservationStation.scala:295-307`). Pair N compute reads slot 1 or 2;
+pair N+1 B load writes the alternate slot. Their intervals above are disjoint,
+so pair N compute cannot recreate fixed resident-B WAR dependency. Within a
+pair, second consumer has no B load, while both computes read same resident
+slot. The normal A and C/D dependencies remain unchanged.
 
 ## G. Fallback
 
@@ -333,25 +425,26 @@ Stage B is not part of v1 and must not expand v1's ISA contract prematurely.
    ordinary forwarding.
 4. **YES** - local command is removed from `io.out.valid`.
 5. **YES** - policy metadata is excluded from `io.busy`.
-6. **NO** - current source lacks a verified `contextsEmpty` signal and has
-   shared `is_resadd`/allocation state; implementation must add guards and
-   prove isolation.
+6. **PASS** - policy is materialized into each LOOP_WS context at accept;
+   head/tail lifecycle and registered request fields preserve both contexts.
+   Resadd remains rejected because current `is_resadd` is shared.
 7. **YES, conditionally** - zero base suppresses B loader; execute retains
    `b_ex_spad_id` mapping. Must verify generated context ordering.
-8. **UNRESOLVED** - current source establishes two partitions and reserves
-   context slots, but this checkout lacks the exact workload tile/config evidence
-   needed for a source-only capacity proof.
+8. **FAIL** - source auto-tiling produces `I0=1` for 128x256x256, while the
+   requested proof assumes `I0=2`. Explicit tile override intervals are safe,
+   but source does not establish that override.
 9. **YES, conditionally** - nonzero address remains canonical; mismatch path
    must avoid writing zero into the context.
 10. **YES by proposed state machine** - reset, clear, flush, and last-pair
     transitions are explicit; implementation proof remains.
 11. **YES** - software fixes paired-I shape/order; RTL checks descriptor and
     supported flags. Outer I/J/K concepts are not inferred from one descriptor.
-12. **UNRESOLVED** - existing rolling-SW traffic is documented, but exact
-    overlap equivalence requires implementation and performance validation,
-    explicitly outside this task.
+12. **PASS** - source-level command table matches Rolling-SW: same B address
+    sequence, slots, LOAD2 suppression, preload source, compute source, and
+    disjoint alternating-slot dependencies. Runtime equivalence still needs
+    implementation validation.
 
-Because questions 6, 8, and 12 remain unresolved from source alone, this gate
+Because Gate 8 fails against the requested `I0=2` source premise, this gate
 must not declare implementation readiness.
 
 ## Unresolved items
@@ -364,7 +457,7 @@ must not declare implementation readiness.
    permission.
 4. Exact capacity-safe tile evidence and exact Rolling-SW source location must
    be supplied by the prototype checkout owner.
-5. Concurrent-context isolation and shared `is_resadd` interaction require
-   implementation-level proof.
+5. Requested 128x256x256 `I0=2` premise conflicts with current source
+   auto-tiling (`I0=1`); explicit tile override required.
 
 **DESIGN NOT READY**
