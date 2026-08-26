@@ -1,8 +1,8 @@
 # STOB Step 3: `XGEMMINI.REUSE_SCHED` Design
 
-Status: **DESIGN NOT READY**. Gate 8 fails for the requested canonical
-`I0=2` premise: current source derives a larger automatic I tile, so that
-premise is not source-supported without a software tile override.
+Status: **DESIGN READY FOR IMPLEMENTATION**. Source provenance restores
+`tile_I=5,tile_J=6,tile_K=16`, therefore `I0=2,J0=3,K0=1` for the measured
+128x256x256 Rolling-SW workload. Gate 8A and 8B both pass.
 
 ## A. Purpose
 
@@ -198,53 +198,85 @@ descriptor-valid state.
 
 ## B-local address capacity proof
 
-Current default source configuration is `DIM=16`, `BANK_NUM=4`,
-`BANK_ROWS=65,536`, `SP_ROWS=262,144` (`Configs.scala:14-43`,
-`GemminiConfigs.scala:98-106`). Thus one context partition is
-`max_addr / 2 = 131,072` local rows.
+The measured software revision uses generated parameters
+`DIM=16`, `BANK_NUM=4`, `BANK_ROWS=4,096`, `ACC_ROWS=1,024`
+(`software/gemmini-rocc-tests/include/gemmini_params.h:7-19`). These values
+drive software tiling. RTL `GemminiConfigs.defaultConfig` declares
+`sp_capacity=256 KB`, `acc_capacity=64 KB` (`GemminiConfigs.scala:37-42`).
+The active hardware configuration must keep generated software parameters
+consistent in production. Conservative generated partition is 8,192 rows;
+declared 256 KB RTL capacity gives 131,072 rows per context partition. Both
+are capacity-safe for measured tile.
 
-For requested canonical `I0=2`, `K0=1`, the implied paired-I tile is
-`tile_I=4` (64 rows). The source loop layout uses `tile_K=16` and
-`tile_J=4` for each 64-column B slab. One B slab footprint is:
+The source auto-tiler computes:
 
 ```text
-B rows = tile_K * tile_J * DIM = 16 * 4 * 16 = 1,024 rows
-B bytes = 1,024 * DIM * 1 byte = 16,384 bytes
+db_max_tile_i_j = floor(sqrt((ACC_ROWS/2)/DIM)) = floor(sqrt(32)) = 5
+db_max_tile_k   = (BANK_NUM*BANK_ROWS/4/DIM)/5 = 256/5 = 51
+initial tile    = 5, 5, 16
+```
+
+Its fill loop increases J to 6 (`5*6*16 = 480 <= ACC_ROWS/2`) but rejects
+I=6 (`6*6*16 = 576 > ACC_ROWS/2`). K is already the complete K dimension.
+Final tile is therefore `tile_I=5,tile_J=6,tile_K=16`.
+
+For 128x256x256 and `DIM=16`:
+
+```text
+total blocks = I=8, J=16, K=16
+I0 = ceil(8/5)  = 2
+J0 = ceil(16/6) = 3
+K0 = ceil(16/16)= 1
+```
+
+For a non-tail B slab, one B footprint is:
+
+```text
+B rows = tile_K * tile_J * DIM = 16 * 6 * 16 = 1,536 rows
+B bytes = 1,536 * DIM * 1 byte = 24,576 bytes
 ```
 
 `b_ex_spad_id` maps in both load and execute paths
-(`LoopMatmul.scala:967-1008`):
+(`LoopMatmul.scala:967-1008`). With one partition of 8,192 rows:
 
 | B slot | `addr_end` | B interval, half-open |
 |---:|---:|---|
-| 1 | `131,072` | `[130,048, 131,072)` |
-| 2 | `262,144` | `[261,120, 262,144)` |
+| 1 | `8,192` | `[6,656, 8,192)` |
+| 2 | `16,384` | `[14,848, 16,384)` |
 
-A uses matching partition start:
+A non-tail A slab uses `tile_I*tile_K*DIM = 5*16*16 = 1,280` rows:
 
 | A slot | `addr_start` | A interval for 64x256 A slab |
 |---:|---:|---|
-| 1 | `0` | `[0, 1,024)` |
-| 2 | `131,072` | `[131,072, 132,096)` |
+| 1 | `0` | `[0, 1,280)` |
+| 2 | `8,192` | `[8,192, 9,472)` |
 
 Thus A and B intervals do not overlap, including when both IDs have same
 parity. D/C live in accumulator addresses, not scratchpad addresses.
-Different B slots are disjoint by `131,072` rows. Slot 2 ends at the physical
+Different B slots are disjoint by `8,192` rows. If active RTL capacity is
+256 KB, intervals expand to slot 1 `[129,536,131,072)`, slot 2
+`[260,608,262,144)`, A slot 1 `[0,1,280)`, and A slot 2
+`[131,072,132,352)`; these are also isolated. Slot 2 ends at the physical
 scratchpad limit and includes the two globally reserved top DIM rows
 (`GBL_B_SP_ROW_ADDR_1/2`); these rows are the existing global B reservation,
 not an additional live A/D region, and current LOOP_WS already uses this
 mapping.
 
-**Gate 8: FAIL for source-only requested premise.** The address arithmetic is
-capacity-safe if `tile_I=4,tile_J=4,tile_K=16` is supplied. But current
-`tiled_matmul_auto` starts WS with `tile_I=8,tile_J=16,tile_K=16` for
-128x256x256 (`gemmini.h:1270-1310`), yielding `I0=1`, not `I0=2`.
-The source therefore does not prove the exact requested canonical
-`I0=2` workload. It proves slot capacity only for an explicit tile override.
+Tail B slab uses `tile_J=4`, so its actual footprint is 1,024 rows and fits
+inside the same reserved interval. Tail A slab uses `tile_I=3`, so it is
+smaller. Total live A+B rows per slot are at most `1,280+1,536=2,816`,
+below `8,192`; no A/B or slot overlap exists.
+
+**Gate 8A: PASS.** Exact generated-parameter intervals fit the conservative
+8,192-row partition. The declared 256 KB RTL partition is larger and also
+isolates A, B, D/C, and alternate B slot.
+
+**Gate 8B: PASS.** Current canonical software auto-tiler produces
+`I0=2,J0=3,K0=1`; paired-I B reuse is real, not an explicit tile override.
 
 ## Rolling-SW versus Custom23 command semantics
 
-Under the requested `I0=2,K0=1`, with four J slabs, table entries are:
+Under actual `I0=2,J0=3,K0=1`, table entries are:
 
 | pair | consumer | B DRAM address | B slot | LOAD2 | PRELOAD source | COMPUTE source |
 |---:|---|---|---:|---|---|---|
@@ -254,8 +286,6 @@ Under the requested `I0=2,K0=1`, with four J slabs, table entries are:
 | 1 | second `(i1,j1)` | `0` / NULL | 2 | no | slot 2 | slot 2 |
 | 2 | first `(i0,j2)` | `B[j0=2]` | 1 | yes | slot 1 | slot 1 |
 | 2 | second `(i1,j2)` | `0` / NULL | 1 | no | slot 1 | slot 1 |
-| 3 | first `(i0,j3)` | `B[j0=3]` | 2 | yes | slot 2 | slot 2 |
-| 3 | second `(i1,j3)` | `0` / NULL | 2 | no | slot 2 | slot 2 |
 
 Rolling-SW materializes NULL as B DRAM address zero before LOOP_WS
 (`gemmini.h:780-856`). Custom23 keeps real B address in both software
@@ -390,6 +420,64 @@ or if `instret` reduction is insufficient. Stage B candidates:
 
 Stage B is not part of v1 and must not expand v1's ISA contract prematurely.
 
+## Rolling-SW provenance and tiling provenance
+
+The 37,627-cycle Rolling-SW source is identified exactly:
+
+* Chipyard `step3/prototype-rolling-b`: `174a8d5f896f1684a001fad432d32108af335178`
+* Gemmini gitlink: `598fb2dc043a18b6ef314b2ce71464a157c21ee3`
+* Gemmini source ancestry: `36b639cc0f37f7983d3a45a4c00eb4f6ee813624`
+* rocc-tests gitlink: `b420f14d7a3c9579d5bbdae288d1d0ca4d737aa2`
+* rolling source commit: `3b5ec438b81f37d66a4d10a075a09f45394dcd37`
+
+`3b5ec43` adds rolling policy code to `tiled_matmul_ws_perf.c` and
+`gemmini.h`; it does not add a tile override. Its generated parameters are
+`DIM=16`, `BANK_NUM=4`, `BANK_ROWS=4096`, `ACC_ROWS=1024`
+(`include/gemmini_params.h:7-19`). The measured source therefore computes
+`tile_I=5,tile_J=6,tile_K=16`, `I0=2,J0=3,K0=1`.
+
+| Branch/experiment | Chipyard SHA | Gemmini SHA | rocc-tests SHA | E2E | instret | tiling |
+|---|---|---|---|---:|---:|---|
+| `step3-base-1.13.0` | not present in origin | -- | -- | -- | -- | unavailable |
+| `step3/common-bench` | `e6a4a9448b5c62823e7a1ecbf90fe5ac43e3c754` | `5ed95d7a55432705bc7ec173aae6ff2de73aa3c1` | `f8083fffc1677db62a7b4e2bdb1c1cd5c5f712bc` | baseline 37,962 | 772 | 5x6x16; 2x3x1 |
+| `step3/reuse-policy` | `e6a4a9448b5c62823e7a1ecbf90fe5ac43e3c754` | `5ed95d7a55432705bc7ec173aae6ff2de73aa3c1` | `f8083fffc1677db62a7b4e2bdb1c1cd5c5f712bc` | not separately recorded | -- | 5x6x16; 2x3x1 |
+| `step3/prototype-rolling-b` | `174a8d5f896f1684a001fad432d32108af335178` | `598fb2dc043a18b6ef314b2ce71464a157c21ee3` | `b420f14d7a3c9579d5bbdae288d1d0ca4d737aa2` | 37,627 Rolling-SW | 824 | 5x6x16; 2x3x1 |
+| `step3/custom-reuse23-design` source | `174a8d5f896f1684a001fad432d32108af335178` | `598fb2dc043a18b6ef314b2ce71464a157c21ee3` | `b420f14d7a3c9579d5bbdae288d1d0ca4d737aa2` | not run | -- | 5x6x16; 2x3x1 |
+
+The metric values are the previously recorded experiment results; repository
+history contains source and commit provenance, not a committed measurement
+log. The rolling and baseline rocc-tests parameter files have identical
+capacity values. The `3b5ec43` diff changes reuse ordering and NULL B
+arguments, not auto-tiler arithmetic. Gemmini `36b639c` adds diagnostics;
+Chipyard `174a8d5f` only updates accumulator-config gitlink. No source or
+commit evidence supports an 8x16x16 result for this workload.
+
+Current canonical follows the same `tiled_matmul_auto` calculation and
+generated parameters, but baseline policy keeps canonical i-major ordering:
+
+```text
+total blocks: I=8, J=16, K=16
+tile: 5, 6, 16
+I0=ceil(8/5)=2, J0=ceil(16/6)=3, K0=ceil(16/16)=1
+```
+
+Rolling policy changes only eligible ordering and B reuse:
+`(0,0),(1,0),(0,1),(1,1),(0,2),(1,2)`, with B slots
+`1,1,2,2,1,1`. It does not change tiling.
+
+Root cause of earlier divergence classification: **H, measurement/source
+provenance interpretation error**, not dimension, algorithm, capacity,
+explicit override, macro, or Gemmini-version divergence. The earlier 8x16x16
+calculation used ungenerated RTL defaults instead of
+`software/gemmini-rocc-tests/include/gemmini_params.h`.
+
+Explicit tile override is unnecessary for this recovered workload and has no
+source evidence. A fair future protocol remains:
+explicit-tile baseline vs explicit-tile Rolling-SW vs explicit-tile Custom23,
+with identical dimensions, generated parameters, and tile values. Any baseline
+versus explicit-Custom23 comparison mixes tiling and ISA effects and is invalid.
+Baseline delta without a run is **IMPLEMENTATION/EXPERIMENT REQUIRED**.
+
 ## Source audit and design gate
 
 ### Source evidence
@@ -430,9 +518,8 @@ Stage B is not part of v1 and must not expand v1's ISA contract prematurely.
    Resadd remains rejected because current `is_resadd` is shared.
 7. **YES, conditionally** - zero base suppresses B loader; execute retains
    `b_ex_spad_id` mapping. Must verify generated context ordering.
-8. **FAIL** - source auto-tiling produces `I0=1` for 128x256x256, while the
-   requested proof assumes `I0=2`. Explicit tile override intervals are safe,
-   but source does not establish that override.
+8. **PASS** - Gate 8A address/capacity and Gate 8B workload applicability both
+   pass for generated `5x6x16`, `I0=2,J0=3,K0=1`.
 9. **YES, conditionally** - nonzero address remains canonical; mismatch path
    must avoid writing zero into the context.
 10. **YES by proposed state machine** - reset, clear, flush, and last-pair
@@ -444,8 +531,8 @@ Stage B is not part of v1 and must not expand v1's ISA contract prematurely.
     disjoint alternating-slot dependencies. Runtime equivalence still needs
     implementation validation.
 
-Because Gate 8 fails against the requested `I0=2` source premise, this gate
-must not declare implementation readiness.
+All twelve gate questions are resolved at source level. Runtime correctness,
+performance, and PPA remain implementation validation work.
 
 ## Unresolved items
 
@@ -455,9 +542,8 @@ must not declare implementation readiness.
    Chipyard submodule.
 3. Pushes to all three origins failed because account `model3088` lacks write
    permission.
-4. Exact capacity-safe tile evidence and exact Rolling-SW source location must
-   be supplied by the prototype checkout owner.
-5. Requested 128x256x256 `I0=2` premise conflicts with current source
-   auto-tiling (`I0=1`); explicit tile override required.
+4. The recorded metric log is external to Git; source revision provenance is
+   exact.
+5. Runtime Custom23 equivalence and performance remain implementation tests.
 
-**DESIGN NOT READY**
+**DESIGN READY FOR IMPLEMENTATION**
